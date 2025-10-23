@@ -13,6 +13,7 @@ import tempfile
 from PyPDF2 import PdfReader
 from docx import Document
 from emergentintegrations.llm.chat import LlmChat, UserMessage
+import re
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -29,21 +30,24 @@ app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
 # Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-class StatusCheckCreate(BaseModel):
-    client_name: str
-
 class AnalysisResult(BaseModel):
     score: int
     strengths: List[str]
     weaknesses: List[str]
     improvementTips: List[str]
+
+class OptimizeResult(BaseModel):
+    originalText: str
+    improvedText: str
+
+class CoverLetterResult(BaseModel):
+    coverLetter: str
+
+class PortfolioHealth(BaseModel):
+    skillsMatch: int
+    keywordsFound: List[str]
+    missingKeywords: List[str]
+    suggestedLearningPath: List[str]
 
 # Helper functions
 def extract_text_from_pdf(file_path: str) -> str:
@@ -87,18 +91,25 @@ def extract_text_from_file(file_path: str, filename: str) -> str:
     else:
         raise HTTPException(status_code=400, detail="Unsupported file format. Please upload PDF, DOCX, or TXT files.")
 
-async def analyze_resume_with_claude(resume_text: str, job_description: str) -> AnalysisResult:
-    """Analyze resume against job description using Claude"""
+async def get_claude_response(prompt: str, system_message: str = "You are an expert HR analyst and resume reviewer.") -> str:
+    """Get response from Claude"""
     try:
-        # Initialize LLM Chat with Claude Sonnet 4
         chat = LlmChat(
             api_key=os.environ.get('EMERGENT_LLM_KEY'),
-            session_id=f"analysis_{uuid.uuid4()}",
-            system_message="You are an expert HR analyst and resume reviewer. Provide accurate, constructive feedback on resumes."
+            session_id=f"session_{uuid.uuid4()}",
+            system_message=system_message
         ).with_model("anthropic", "claude-sonnet-4-20250514")
         
-        # Create analysis prompt
-        prompt = f"""Analyze the following resume against the job description and provide a comprehensive assessment.
+        user_message = UserMessage(text=prompt)
+        response = await chat.send_message(user_message)
+        return response.strip()
+    except Exception as e:
+        logging.error(f"Claude API error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"AI service error: {str(e)}")
+
+async def analyze_resume_with_claude(resume_text: str, job_description: str) -> AnalysisResult:
+    """Analyze resume against job description using Claude"""
+    prompt = f"""Analyze the following resume against the job description and provide a comprehensive assessment.
 
 RESUME:
 {resume_text}
@@ -115,15 +126,12 @@ Provide your analysis in the following JSON format (respond ONLY with valid JSON
 }}
 
 Ensure the score is realistic based on the match between resume and job description."""
-        
-        user_message = UserMessage(text=prompt)
-        response = await chat.send_message(user_message)
-        
-        # Parse response
-        import json
+    
+    try:
+        response = await get_claude_response(prompt)
         
         # Clean response if needed
-        response_text = response.strip()
+        response_text = response
         if response_text.startswith('```json'):
             response_text = response_text[7:]
         if response_text.startswith('```'):
@@ -132,6 +140,7 @@ Ensure the score is realistic based on the match between resume and job descript
             response_text = response_text[:-3]
         response_text = response_text.strip()
         
+        import json
         result = json.loads(response_text)
         
         return AnalysisResult(
@@ -159,18 +168,15 @@ async def analyze_resume(
 ):
     """Analyze resume against job description"""
     
-    # Validate file
     if not resume.filename:
         raise HTTPException(status_code=400, detail="No file uploaded")
     
-    # Save file temporarily
     with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{resume.filename}") as tmp_file:
         content = await resume.read()
         tmp_file.write(content)
         tmp_file_path = tmp_file.name
     
     try:
-        # Extract text from resume
         resume_text = extract_text_from_file(tmp_file_path, resume.filename)
         
         if not resume_text:
@@ -179,36 +185,200 @@ async def analyze_resume(
         if not jobDescription.strip():
             raise HTTPException(status_code=400, detail="Job description is required")
         
-        # Analyze with Claude
         result = await analyze_resume_with_claude(resume_text, jobDescription)
-        
         return result
         
     finally:
-        # Clean up temporary file
         if os.path.exists(tmp_file_path):
             os.unlink(tmp_file_path)
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
+@api_router.post("/optimize", response_model=OptimizeResult)
+async def optimize_resume(
+    resume: UploadFile = File(...),
+    jobDescription: str = Form(...)
+):
+    """Optimize resume sections for better ATS match"""
     
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
+    if not resume.filename:
+        raise HTTPException(status_code=400, detail="No file uploaded")
     
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+    with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{resume.filename}") as tmp_file:
+        content = await resume.read()
+        tmp_file.write(content)
+        tmp_file_path = tmp_file.name
+    
+    try:
+        resume_text = extract_text_from_file(tmp_file_path, resume.filename)
+        
+        if not resume_text:
+            raise HTTPException(status_code=400, detail="Could not extract text from resume")
+        
+        prompt = f"""You are an expert resume writer and ATS optimization specialist.
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
+ORIGINAL RESUME:
+{resume_text}
+
+JOB DESCRIPTION:
+{jobDescription}
+
+Rewrite the weak sections of this resume to:
+1. Better match ATS keywords from the job description
+2. Use more professional and impactful language
+3. Quantify achievements where possible
+4. Improve overall readability and structure
+
+Provide your response in this JSON format (respond ONLY with valid JSON):
+{{
+  "originalText": "<keep the original resume text here>",
+  "improvedText": "<provide the optimized version with improvements>"
+}}"""
+        
+        response = await get_claude_response(prompt, "You are an expert resume writer and ATS optimization specialist.")
+        
+        # Clean response
+        response_text = response
+        if response_text.startswith('```json'):
+            response_text = response_text[7:]
+        if response_text.startswith('```'):
+            response_text = response_text[3:]
+        if response_text.endswith('```'):
+            response_text = response_text[:-3]
+        response_text = response_text.strip()
+        
+        import json
+        result = json.loads(response_text)
+        
+        return OptimizeResult(
+            originalText=result['originalText'],
+            improvedText=result['improvedText']
+        )
+        
+    finally:
+        if os.path.exists(tmp_file_path):
+            os.unlink(tmp_file_path)
+
+@api_router.post("/generate-cover-letter", response_model=CoverLetterResult)
+async def generate_cover_letter(
+    resumeSummary: str = Form(...),
+    jobDescription: str = Form(...)
+):
+    """Generate personalized cover letter"""
     
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
+    if not resumeSummary.strip():
+        raise HTTPException(status_code=400, detail="Resume summary is required")
     
-    return status_checks
+    if not jobDescription.strip():
+        raise HTTPException(status_code=400, detail="Job description is required")
+    
+    prompt = f"""You are a professional cover letter writer.
+
+RESUME SUMMARY:
+{resumeSummary}
+
+JOB DESCRIPTION:
+{jobDescription}
+
+Write a compelling, personalized cover letter that:
+1. Opens with a strong hook related to the company/role
+2. Highlights relevant skills and experiences from the resume summary
+3. Demonstrates enthusiasm and fit for the role
+4. Includes specific examples and achievements
+5. Closes with a confident call to action
+6. Uses professional but engaging tone
+7. Is 3-4 paragraphs long
+
+Provide your response in JSON format (respond ONLY with valid JSON):
+{{
+  "coverLetter": "<the complete cover letter text>"
+}}"""
+    
+    try:
+        response = await get_claude_response(prompt, "You are a professional cover letter writer.")
+        
+        # Clean response
+        response_text = response
+        if response_text.startswith('```json'):
+            response_text = response_text[7:]
+        if response_text.startswith('```'):
+            response_text = response_text[3:]
+        if response_text.endswith('```'):
+            response_text = response_text[:-3]
+        response_text = response_text.strip()
+        
+        import json
+        result = json.loads(response_text)
+        
+        return CoverLetterResult(
+            coverLetter=result['coverLetter']
+        )
+    except Exception as e:
+        logging.error(f"Cover letter generation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error generating cover letter: {str(e)}")
+
+@api_router.post("/portfolio-health", response_model=PortfolioHealth)
+async def get_portfolio_health(
+    resume: UploadFile = File(...),
+    jobDescription: str = Form(...)
+):
+    """Get portfolio health dashboard metrics"""
+    
+    if not resume.filename:
+        raise HTTPException(status_code=400, detail="No file uploaded")
+    
+    with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{resume.filename}") as tmp_file:
+        content = await resume.read()
+        tmp_file.write(content)
+        tmp_file_path = tmp_file.name
+    
+    try:
+        resume_text = extract_text_from_file(tmp_file_path, resume.filename)
+        
+        if not resume_text:
+            raise HTTPException(status_code=400, detail="Could not extract text from resume")
+        
+        prompt = f"""Analyze this resume and job description to provide portfolio health metrics.
+
+RESUME:
+{resume_text}
+
+JOB DESCRIPTION:
+{jobDescription}
+
+Provide your analysis in JSON format (respond ONLY with valid JSON):
+{{
+  "skillsMatch": <percentage 0-100 of how well skills match>,
+  "keywordsFound": ["keyword1", "keyword2", "keyword3", "keyword4", "keyword5"],
+  "missingKeywords": ["missing1", "missing2", "missing3", "missing4"],
+  "suggestedLearningPath": ["skill to learn 1", "skill to learn 2", "skill to learn 3"]
+}}
+
+Focus on technical skills, tools, and technologies mentioned in the job description."""
+        
+        response = await get_claude_response(prompt)
+        
+        # Clean response
+        response_text = response
+        if response_text.startswith('```json'):
+            response_text = response_text[7:]
+        if response_text.startswith('```'):
+            response_text = response_text[3:]
+        if response_text.endswith('```'):
+            response_text = response_text[:-3]
+        response_text = response_text.strip()
+        
+        import json
+        result = json.loads(response_text)
+        
+        return PortfolioHealth(
+            skillsMatch=result['skillsMatch'],
+            keywordsFound=result['keywordsFound'],
+            missingKeywords=result['missingKeywords'],
+            suggestedLearningPath=result['suggestedLearningPath']
+        )
+        
+    finally:
+        if os.path.exists(tmp_file_path):
+            os.unlink(tmp_file_path)
 
 # Include the router in the main app
 app.include_router(api_router)
